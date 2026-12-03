@@ -410,9 +410,9 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
       return false;
     };
 
-    const matchingMatches = (matchesList || []).filter((m) =>
-      m.player_stats?.some(isMatchingPlayerStat)
-    );
+    const matchingMatches = [...(matchesList || [])]
+      .filter((m) => (m.player_stats || (m as any).playerStats)?.some(isMatchingPlayerStat))
+      .sort((m1, m2) => getMatchTimestamp(m1) - getMatchTimestamp(m2));
 
     let matchPts = 0;
     let matchReb = 0;
@@ -437,10 +437,11 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
     let matchDigs = 0;
 
     matchingMatches.forEach((m) => {
-      const ps = m.player_stats?.find(isMatchingPlayerStat);
+      const statsList = m.player_stats || (m as any).playerStats || [];
+      const ps = statsList.find(isMatchingPlayerStat);
       if (ps) {
         const rawPs = ps as any;
-        const pts = Number(rawPs.pts || rawPs.stats?.points || rawPs.stats?.pts || 0);
+        const pts = Number(rawPs.pts ?? rawPs.points ?? rawPs.stats?.points ?? rawPs.stats?.pts ?? 0);
         matchPts += pts;
         matchReb += Number(rawPs.reb || rawPs.stats?.rebounds || rawPs.stats?.reb || 0);
         matchAst += Number(rawPs.ast || rawPs.stats?.assists || rawPs.stats?.ast || 0);
@@ -449,7 +450,22 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
         matchTo += Number(rawPs.to || rawPs.stats?.turnovers || rawPs.stats?.to || 0);
         matchFgm += Number(rawPs.fgm || rawPs.stats?.field_goals_made || rawPs.stats?.fgm || 0);
         matchFga += Number(rawPs.fga || rawPs.stats?.field_goals_attempted || rawPs.stats?.fga || 0);
-        if (pts > 0) matchTrends.push(pts);
+
+        const matchSport = String(m.sport_category || a.sport_category || a.sport_type || a.sport || "").toUpperCase();
+        if (matchSport.includes("VOLLEY")) {
+          const vVal = Number(rawPs.pts ?? rawPs.points ?? rawPs.kills ?? rawPs.spike_kills ?? rawPs.stats?.kills ?? rawPs.stats?.pts ?? 0);
+          matchTrends.push(Number.isFinite(vVal) ? vVal : 0);
+        } else if (matchSport.includes("SWIM") || matchSport.includes("TRACK") || matchSport.includes("FIELD") || matchSport.includes("RUN")) {
+          const rawMark = rawPs.finish_time ?? rawPs.time ?? rawPs.mark ?? rawPs.stats?.finish_time ?? rawPs.stats?.time ?? rawPs.stats?.mark ?? rawPs.distance_meters;
+          const parsedMark = typeof rawMark === "number" ? rawMark : parseTimeToSeconds(String(rawMark || ""));
+          if (Number.isFinite(parsedMark) && parsedMark > 0) {
+            matchTrends.push(parsedMark);
+          } else {
+            matchTrends.push(Number.isFinite(pts) ? pts : 0);
+          }
+        } else {
+          matchTrends.push(Number.isFinite(pts) ? pts : 0);
+        }
 
         // Rank / Placement / Podiums
         const rank = Number(rawPs.placement_rank || rawPs.rank || rawPs.place || rawPs.stats?.placement_rank || rawPs.stats?.rank || 0);
@@ -610,8 +626,7 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
       ? `${Math.round(verticalCm / 2.54)}"`
       : (a.biometrics?.vertical_jump_in && a.biometrics.vertical_jump_in !== "30\"" ? a.biometrics.vertical_jump_in : "-");
 
-    const rawTrends = a.scoring_trends_last_10;
-    const trends = Array.isArray(rawTrends) && rawTrends.length > 0 ? rawTrends : (matchTrends.length > 0 ? matchTrends : (ppg > 0 ? [ppg] : []));
+    const trends = matchTrends.slice(-10);
     const resolvedAvatar = a.avatar_url || a.profile_image || a.profile_picture || a.photo_url || a.avatar || "";
 
     return {
@@ -768,7 +783,10 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
             setMatchHistoryList(cached.matchHistoryList);
           }
           if (Array.isArray(cached.perfAthletes) && cached.perfAthletes.length > 0) {
-            const scopedPerf = filterByCachedSport(cached.perfAthletes);
+            const cachedMatches = Array.isArray(cached.matchHistoryList) ? cached.matchHistoryList : [];
+            const scopedPerf = filterByCachedSport(cached.perfAthletes).map((pa: any) =>
+              computeAthletePerformance(pa, cachedMatches)
+            );
             setPerfAthletes(scopedPerf);
             if (scopedPerf[0]) {
               setSelectedPerfAthlete(scopedPerf[0]);
@@ -820,7 +838,10 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
           await AsyncStorage.removeItem(COACH_DASHBOARD_CACHE_KEY).catch(() => null);
         }
         const activeCid = String(coach?.coach_id || coach?.user_id || currentUser?.coachId || currentUser?.uid || "").replace(/^coach_/, "");
-        const matchesEndpoint = activeCid ? `/matches?coach_id=${encodeURIComponent(activeCid)}&fresh=true` : `/matches?fresh=true`;
+        const freshSuffix = forceFresh ? "&fresh=true" : "";
+        const matchesEndpoint = activeCid
+          ? `/matches?coach_id=${encodeURIComponent(activeCid)}${freshSuffix}`
+          : (forceFresh ? `/matches?fresh=true` : `/matches`);
         const [
           profileRes,
           teamsRes,
@@ -844,11 +865,11 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
           withSyncTimeout(requestAuthenticatedJson("/notifications", "GET", undefined, forceFresh).catch(() => null)),
           withSyncTimeout(requestAuthenticatedJson("/scouting/proposals/list", "GET", undefined, forceFresh).catch(() => null)),
           withSyncTimeout(requestAuthenticatedJson("/inquiries", "GET", undefined, forceFresh).catch(() => null)),
-          withSyncTimeout(getSportsOfflineFirst(forceFresh).catch(() => []), 6000, []),
-          withSyncTimeout(getMatchesOfflineFirst(forceFresh).catch(() => []), 6000, []),
-          withSyncTimeout(getAthletesOfflineFirst(undefined, forceFresh).catch(() => []), 1500, []),
-          withSyncTimeout(getCoachProfileOfflineFirst(undefined, forceFresh).catch(() => null), 3000, null),
-          withSyncTimeout(getTeamsOfflineFirst(forceFresh).catch(() => []), 2000, []),
+          withSyncTimeout(getSportsOfflineFirst(forceFresh).catch(() => []), 4000, []),
+          forceFresh ? Promise.resolve([]) : withSyncTimeout(getMatchesOfflineFirst(false).catch(() => []), 2500, []),
+          forceFresh ? Promise.resolve([]) : withSyncTimeout(getAthletesOfflineFirst(undefined, false).catch(() => []), 1500, []),
+          forceFresh ? Promise.resolve(null) : withSyncTimeout(getCoachProfileOfflineFirst(undefined, false).catch(() => null), 2000, null),
+          forceFresh ? Promise.resolve([]) : withSyncTimeout(getTeamsOfflineFirst(false).catch(() => []), 2000, []),
         ]);
 
         const allTeamsRes: any = null;
@@ -3033,7 +3054,7 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
                 const newRpg = Math.round(((prevRpg * prevGp + matchReb) / newGp) * 10) / 10;
                 const newApg = Math.round(((prevApg * prevGp + matchAst) / newGp) * 10) / 10;
                 const newPer = Math.round(newPpg * 1.2 + newRpg * 1.0 + newApg * 1.5);
-                const newTrends = [...(ath.scoring_trends_last_10 || (prevPpg > 0 ? [prevPpg] : [])), matchPts].slice(-10);
+                const newTrends = [...(Array.isArray(ath.scoring_trends_last_10) ? ath.scoring_trends_last_10 : []), matchPts].slice(-10);
 
                 const updatedAthlete: AthletePerformanceProfile = {
                   ...ath,
@@ -3155,7 +3176,7 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
     }
   }, []);
 
-  if (accountStatus.toLowerCase() === "rejected") {
+  if (accountStatus.toLowerCase() === "rejected" || accountStatus.toLowerCase() === "declined") {
     return (
       <View style={[styles.container, { backgroundColor: "#0B132B", justifyContent: "center", alignItems: "center", padding: 24 }]}>
         <StatusBar style="light" />
@@ -3525,7 +3546,7 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
                   const newApg = Number(((prevApg * prevGames + gameAst) / newGames).toFixed(1));
                   const newRpg = Number(((prevRpg * prevGames + gameReb) / newGames).toFixed(1));
 
-                  const prevTrends = Array.isArray(curr.scoring_trends_last_10) ? curr.scoring_trends_last_10 : [prevPpg];
+                  const prevTrends = Array.isArray(curr.scoring_trends_last_10) ? curr.scoring_trends_last_10 : [];
                   const newTrends = [...prevTrends, gamePts].slice(-10);
 
                   const newRating = Math.min(99, Math.max(75, Math.round(70 + (newPpg * 0.5) + (newApg * 0.8) + (newRpg * 0.6))));
@@ -4188,6 +4209,9 @@ const DEFAULT_EMPTY_PERF_ATHLETE: AthletePerformanceProfile = {
       {activeView === "perf_basketball_result" && (
         <BasketballMatchResult
           matchItem={selectedMatchItem}
+          coachTeams={teams}
+          coachAthletes={athletesPool}
+          activeTeam={currentTeam}
           onBack={handleBackFromMatchResult}
         />
       )}

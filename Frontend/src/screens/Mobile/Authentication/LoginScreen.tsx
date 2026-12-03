@@ -223,7 +223,13 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
         const tokenApproved = isCoachAccountApproved(tokenPayload);
         const coachIsApproved = realtimeCheck.isApproved || resultApproved || tokenApproved;
 
-        if (!coachIsApproved) {
+        const isDeclined =
+          realtimeCheck.status === "rejected" ||
+          realtimeCheck.status === "declined" ||
+          String(result?.user?.status || "").toLowerCase() === "rejected" ||
+          String(result?.user?.status || "").toLowerCase() === "declined";
+
+        if (!coachIsApproved && !isDeclined) {
           await SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null);
           await SecureStore.deleteItemAsync(AUTH_REFRESH_TOKEN_KEY).catch(() => null);
           await SecureStore.deleteItemAsync(AUTH_ROLE_KEY).catch(() => null);
@@ -232,10 +238,7 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
             await NativeGoogleSignin.signOut().catch(() => null);
           }
 
-          const isDeclined = realtimeCheck.status === "rejected" || realtimeCheck.status === "declined";
-          const pendingMsg = isDeclined
-            ? "Your coach account application was declined by the system administrator."
-            : "Your account is currently pending System Admin verification.";
+          const pendingMsg = "Your account is currently pending System Admin verification.";
           setFeedback({ tone: "error", message: pendingMsg });
           Alert.alert("Pending Verification", pendingMsg);
           setLoading(false);
@@ -363,16 +366,19 @@ export function LoginScreen({ onGoSignup, onGoReset, onAuthenticated }: LoginScr
           const tokenApproved = isCoachAccountApproved(tokenPayload);
           const coachIsApproved = realtimeCheck.isApproved || resultApproved || tokenApproved;
 
-          if (!coachIsApproved) {
+          const isDeclined =
+            realtimeCheck.status === "rejected" ||
+            realtimeCheck.status === "declined" ||
+            String(result?.user?.status || "").toLowerCase() === "rejected" ||
+            String(result?.user?.status || "").toLowerCase() === "declined";
+
+          if (!coachIsApproved && !isDeclined) {
             await SecureStore.deleteItemAsync(AUTH_TOKEN_KEY).catch(() => null);
             await SecureStore.deleteItemAsync(AUTH_REFRESH_TOKEN_KEY).catch(() => null);
             await SecureStore.deleteItemAsync(AUTH_ROLE_KEY).catch(() => null);
             await invalidateStaleAuthCaches();
 
-            const isDeclined = realtimeCheck.status === "rejected" || realtimeCheck.status === "declined";
-            const pendingMsg = isDeclined
-              ? "Your coach account application was declined by the system administrator."
-              : "Your account is currently pending System Admin verification.";
+            const pendingMsg = "Your account is currently pending System Admin verification.";
             setFeedback({ tone: "error", message: pendingMsg });
             Alert.alert("Pending Verification", pendingMsg);
             setLoading(false);

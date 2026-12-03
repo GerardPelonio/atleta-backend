@@ -812,34 +812,42 @@ export async function registerCoachService(data: Record<string, unknown>, file?:
  */
 export async function loginUserService(email: string, password: string) {
   const cleanEmail = (email || '').trim().toLowerCase();
+  const cleanPassword = (password || '').trim();
 
-  // Try primary db (v2) first, then fall back to v1 for Users
-  const getUserDoc = async (emailStr: string) => {
-    const q = await db.collection('Users').where('email', '==', emailStr).limit(1).get().catch(() => null);
-    if (q && !q.empty) return q.docs[0];
-    return null;
-  };
-
-  let userDoc = await getUserDoc(cleanEmail);
-  if (!userDoc) {
-    userDoc = await getUserDoc(email.trim());
-  }
+  // Fetch Users doc in parallel with Firebase Auth verification to eliminate sequential RTT
+  const getUserDocPromise = db.collection('Users').where('email', '==', cleanEmail).limit(1).get()
+    .then(async (q) => {
+      if (q && !q.empty) return q.docs[0];
+      if (email.trim() !== cleanEmail) {
+        const q2 = await db.collection('Users').where('email', '==', email.trim()).limit(1).get().catch(() => null);
+        if (q2 && !q2.empty) return q2.docs[0];
+      }
+      return null;
+    })
+    .catch(() => null);
 
   let uid = '';
   let firebaseIdToken = '';
+  let authErr: any = null;
 
-  const cleanPassword = (password || '').trim();
-
-  try {
-    let userCredential;
+  const signInPromise = (async () => {
     try {
-      userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, password);
-    } catch {
-      userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, cleanPassword);
+      let userCredential;
+      try {
+        userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, password);
+      } catch {
+        userCredential = await signInWithEmailAndPassword(clientAuth, cleanEmail, cleanPassword);
+      }
+      firebaseIdToken = await userCredential.user.getIdToken();
+      uid = userCredential.user.uid;
+    } catch (err: any) {
+      authErr = err;
     }
-    firebaseIdToken = await userCredential.user.getIdToken();
-    uid = userCredential.user.uid;
-  } catch (err: any) {
+  })();
+
+  let [userDoc] = await Promise.all([getUserDocPromise, signInPromise]);
+
+  if (authErr) {
     if (userDoc) {
       const userData = userDoc.data();
       const storedPass = String(userData.password_hash || userData.password || '');
@@ -855,8 +863,8 @@ export async function loginUserService(email: string, password: string) {
       }
     } else {
       throw {
-        code: err.code || 'auth/invalid-credential',
-        message: err.message || 'Invalid email or password.',
+        code: authErr.code || 'auth/invalid-credential',
+        message: authErr.message || 'Invalid email or password.',
       };
     }
   }
@@ -938,10 +946,14 @@ export async function loginUserService(email: string, password: string) {
     if (!isApprovedFlag && !isApprovedStatus) {
       const entityName = roleStr.includes('coach') ? 'coach' : 'official';
       if (rawStatus === 'rejected' || rawStatus === 'declined') {
-        const reason = userData.rejection_reason ? `: ${userData.rejection_reason}` : '.';
-        throw new ServiceError(`Your ${entityName} account application was declined by the system administrator${reason}`, 403);
+        // Allow declined coaches to authenticate into the mobile resubmission screen
+        if (!roleStr.includes('coach')) {
+          const reason = userData.rejection_reason ? `: ${userData.rejection_reason}` : '.';
+          throw new ServiceError(`Your ${entityName} account application was declined by the system administrator${reason}`, 403);
+        }
+      } else {
+        throw new ServiceError(`Your ${entityName} account is pending system admin approval.`, 403);
       }
-      throw new ServiceError(`Your ${entityName} account is pending system admin approval.`, 403);
     }
   }
 
@@ -1674,14 +1686,13 @@ export async function getUserProfileService(uid: string) {
   const role = userData.role as UserRole;
 
   const profileCollection = ROLE_COLLECTION_MAP[role] || 'Athlete_Profiles';
-  let profileDoc = await db.collection(profileCollection).doc(uid).get();
-  if (!profileDoc.exists) {
-    const prefix = role === 'Athlete' ? 'ath_' : role === 'Coach' ? 'coach_' : role === 'Official' ? 'off_' : role === 'System Admin' ? 'admin_' : '';
-    if (prefix) {
-      profileDoc = await db.collection(profileCollection).doc(`${prefix}${uid}`).get();
-    }
-  }
-  const profileData = profileDoc.exists ? profileDoc.data() : null;
+  const prefix = role === 'Athlete' ? 'ath_' : role === 'Coach' ? 'coach_' : role === 'Official' ? 'off_' : role === 'System Admin' ? 'admin_' : '';
+  const [pRawDoc, pPrefixedDoc] = await Promise.all([
+    db.collection(profileCollection).doc(uid).get().catch(() => null),
+    prefix && !uid.startsWith(prefix) ? db.collection(profileCollection).doc(`${prefix}${uid}`).get().catch(() => null) : Promise.resolve(null),
+  ]);
+  const profileDoc = (pRawDoc && pRawDoc.exists) ? pRawDoc : (pPrefixedDoc && pPrefixedDoc.exists ? pPrefixedDoc : null);
+  const profileData = profileDoc ? profileDoc.data() : null;
   const permissions = ROLE_PERMISSIONS_MAP[role] || [];
 
   const userAvatar = userData.avatar_url || userData.profile_image || profileData?.avatar_url || profileData?.profile_image || null;
@@ -1980,15 +1991,13 @@ export async function changePasswordService(uid: string, newPassword: string) {
 
 export async function updateUserProfileService(uid: string, payload: Record<string, any>) {
   const rawUid = uid.replace(/^(coach_|ath_|off_|admin_)/, '');
-  let userDoc = await db.collection('Users').doc(uid).get();
-  let targetUid = uid;
-  if (!userDoc.exists) {
-    userDoc = await db.collection('Users').doc(rawUid).get();
-    if (userDoc.exists) {
-      targetUid = rawUid;
-    }
-  }
-  if (!userDoc.exists) {
+  const [u1, u2] = await Promise.all([
+    db.collection('Users').doc(uid).get().catch(() => null),
+    rawUid !== uid ? db.collection('Users').doc(rawUid).get().catch(() => null) : Promise.resolve(null),
+  ]);
+  const userDoc = (u1 && u1.exists) ? u1 : (u2 && u2.exists ? u2 : null);
+  const targetUid = (u1 && u1.exists) ? uid : rawUid;
+  if (!userDoc) {
     throw { code: 'USER_NOT_FOUND', message: 'User not found.' };
   }
 
